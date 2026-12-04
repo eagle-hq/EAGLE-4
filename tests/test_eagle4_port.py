@@ -37,6 +37,7 @@ def test_reduced_draft_vocab_is_refused():
     [
         {"attn_norm": True},
         {"enable_post_mlp_norm": True},
+        {"enable_2hs": True},
         {"use_rope": False},
         {"num_hidden_layers": 2},
         {"efficient_lm_head_config": None},

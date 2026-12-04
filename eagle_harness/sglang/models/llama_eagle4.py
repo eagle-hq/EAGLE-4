@@ -88,7 +88,7 @@ def replicate_embedding(
 
 
 # sglang's EAGLE draft worker always shares the target embedding.
-_UNSUPPORTED = {"enable_post_mlp_norm": True, "share_draft_embedding_from_target": False}
+_UNSUPPORTED = {"enable_post_mlp_norm": True, "enable_2hs": True, "share_draft_embedding_from_target": False}
 
 
 def check_supported(config) -> None:

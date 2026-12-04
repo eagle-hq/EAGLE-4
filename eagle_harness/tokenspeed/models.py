@@ -50,7 +50,7 @@ class CandidateRows(LogitsProcessorOutput):
 class LlamaForCausalLMEagle4(LlamaForCausalLMEagle3):
     def __init__(self, config: Any, mapping: Any, quant_config: Any = None, prefix: str = ""):
         # The engine owns dense and latent-MoE draft layers, including attn_norm and NoPE.
-        check_ported(config, unported={"enable_post_mlp_norm": True})
+        check_ported(config, unported={"enable_post_mlp_norm": True, "enable_2hs": True})
         extended_draft = (
             getattr(config, "enable_moe", False)
             or getattr(config, "attn_norm", False)

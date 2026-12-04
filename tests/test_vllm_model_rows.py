@@ -72,6 +72,21 @@ def test_shared_rows_preserve_attention_projection_and_mlp(monkeypatch, draft_ki
     assert calls == ["latent" if draft_kind == "latent" else "dense"]
 
 
+def test_two_hidden_states_are_taken_apart_by_the_final_norm():
+    """The fork's ``enable_2hs`` output: ``norm(first half)`` with no residual, and ``second half + residual``."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):  # a vLLM custom op reads its dispatch from the current config
+        norm = models._TwoStateNorm(2, eps=1e-6)
+    norm.weight.data = torch.tensor([2.0, 3.0])
+    mlp_output = torch.tensor([[3.0, 4.0, 10.0, 20.0]])
+    residual = torch.tensor([[1.0, 2.0]])
+    normed, hidden = norm(mlp_output, residual)
+    rms = torch.tensor(12.5).sqrt()  # of (3, 4)
+    torch.testing.assert_close(normed, torch.tensor([[3.0 * 2.0, 4.0 * 3.0]]) / rms, rtol=1e-5, atol=0)
+    torch.testing.assert_close(hidden, torch.tensor([[11.0, 22.0]]))
+
+
 @pytest.mark.parametrize("context_exists", [False, True])
 def test_latent_rows_enter_engine_context_only_when_missing(monkeypatch, context_exists):
     events = []

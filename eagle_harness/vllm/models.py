@@ -9,7 +9,8 @@ the sliding window of ``layer_types``) plus its own ``lm_head`` and a low-rank c
 the Nemotron drafts are built on top of it (:class:`_Eagle4DecoderLayer`): no rotary positions (``use_rope: false``),
 ``attn_norm`` (``eh_proj`` maps the concatenated input to the hidden size, that projection is the attention residual
 and its RMSNorm feeds q/k/v) and the latent ReLU^2 MoE MLP (``moe_architecture: nemotron_latent_relu2``), which is
-vLLM's own ``NemotronHMoE``, the target's block. The candidate head:
+vLLM's own ``NemotronHMoE``, the target's block. The two hidden states of ``enable_2hs`` are built as well: the MLP
+emits both side by side and :class:`_TwoStateNorm` takes them apart. The candidate head:
 
 1. ``scores = (hidden @ down_proj.T) @ efficient_lm_head.T`` (rank-r estimate over this shard's vocab);
 2. the top ``C`` scores of the shard are the candidates;
@@ -38,7 +39,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import is_forward_context_available, set_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
+from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.model_executor.models.llama_eagle3 import LlamaDecoderLayer as Eagle3LlamaDecoderLayer
@@ -64,8 +65,9 @@ logger = logging.getLogger(__name__)
 # Attributes vLLM adds to draft configs, which the shared validator does not recognize.
 _VLLM_KEYS = ("eagle_aux_hidden_state_layer_ids", "target_layer_count")
 
-# The structures of UNPORTED this model builds: NoPE, attn_norm and the latent MoE (checked below).
-_BUILT = ("enable_moe", "attn_norm", "use_rope", "position_embedding_type", "partial_rotary_factor")
+# The structures of UNPORTED this model builds: NoPE, attn_norm, the latent MoE and the two hidden states (checked
+# below).
+_BUILT = ("enable_moe", "attn_norm", "enable_2hs", "use_rope", "position_embedding_type", "partial_rotary_factor")
 _VLLM_UNPORTED = {key: value for key, value in UNPORTED.items() if key not in _BUILT}
 
 
@@ -79,6 +81,10 @@ def check_supported(config: Any) -> None:
         raise NotImplementedError(
             f"EAGLE-4 MoE drafts are ported for {LATENT_MOE} only, got {_moe_architecture(config)}."
         )
+    if getattr(config, "enable_2hs", False) and (
+        _moe_architecture(config) is not None or getattr(config, "norm_output", False)
+    ):
+        raise NotImplementedError("EAGLE-4 drafts with enable_2hs are ported with the dense MLP and norm_output off.")
 
 
 @contextlib.contextmanager
@@ -142,6 +148,16 @@ class _Eagle4DecoderLayer(Eagle3LlamaDecoderLayer):
         return self.mlp(hidden_states), residual
 
 
+class _TwoStateNorm(RMSNorm):
+    """The final norm of an ``enable_2hs`` draft, whose MLP emits two hidden states side by side. The first is normed,
+    with no residual, into the candidate head's input; the second plus the residual is the hidden state the next
+    draft forward takes. Called and answered like ``RMSNorm(x, residual)``: ``(normed, hidden)``."""
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        for_logits, for_next = x.chunk(2, dim=-1)
+        return super().forward(for_logits), for_next + residual
+
+
 class LlamaForCausalLMEagle4(DraftRowsMixin, Eagle3LlamaForCausalLM):
     # The draft trains its own lm_head; the embedding is the target's (vLLM shares it).
     has_own_lm_head = True
@@ -165,7 +181,8 @@ class LlamaForCausalLMEagle4(DraftRowsMixin, Eagle3LlamaForCausalLM):
         self._init_row_forward(max_rows)
 
     def _build_structures(self, vllm_config: VllmConfig) -> None:
-        """Turn vLLM's EAGLE-3 layer 0 into the draft's: NoPE, attn_norm and the latent MoE where the config says so."""
+        """Turn vLLM's EAGLE-3 layer 0 into the draft's: NoPE, attn_norm, the latent MoE and the two hidden states
+        where the config says so."""
         config, layer = self.config, self.model.layers[0]
         layer.__class__ = _Eagle4DecoderLayer
         # Instance attributes, not class defaults: a class attribute would shadow the submodules nn.Module registers.
@@ -199,6 +216,15 @@ class LlamaForCausalLMEagle4(DraftRowsMixin, Eagle3LlamaForCausalLM):
                 if disable is None:
                     raise NotImplementedError("Nemotron drafts require vLLM SharedExperts.disable_aux_stream")
                 disable()
+        if getattr(config, "enable_2hs", False):
+            layer.mlp.down_proj = RowParallelLinear(
+                input_size=config.intermediate_size,
+                output_size=2 * hidden,
+                bias=False,
+                quant_config=layer.get_quant_config(vllm_config),
+                prefix=f"{layer_prefix}.mlp.down_proj",
+            )
+            self.model.norm = _TwoStateNorm(hidden, eps=config.rms_norm_eps)
 
     def load_weights(self, weights: Any) -> Any:
         """vLLM's EAGLE-3 loading, except the latent MoE's tensors (expert-per-index ``up_proj`` / ``down_proj``, the

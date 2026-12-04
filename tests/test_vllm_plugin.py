@@ -612,6 +612,17 @@ NEMOTRON35_DRAFT = dict(
     max_position_embeddings=1048576,
 )
 NEMOTRON35_MAX_POSITIONS = 1048576
+# Its keys that a dense draft with rotary positions carries as well.
+DENSE_DRAFT_KEYS = (
+    "architectures",
+    "num_hidden_layers",
+    "hidden_size",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "intermediate_size",
+    "vocab_size",
+    "efficient_lm_head_config",
+)
 
 
 def test_base_layer_config_restores_after_constructor_failure():
@@ -649,6 +660,19 @@ def test_vllm_builds_the_nemotron_draft_structures():
         check_supported(transformers.LlamaConfig(**swiglu_moe))
     with pytest.raises(NotImplementedError, match="enable_post_mlp_norm"):
         check_supported(transformers.LlamaConfig(**{**NEMOTRON35_DRAFT, "enable_post_mlp_norm": True}))
+
+
+def test_vllm_builds_two_hidden_states_on_a_dense_draft_only():
+    import transformers
+
+    from eagle_harness.vllm.models import check_supported
+
+    dense = {key: NEMOTRON35_DRAFT[key] for key in DENSE_DRAFT_KEYS}
+    check_supported(transformers.LlamaConfig(**dense, enable_2hs=True))
+    with pytest.raises(NotImplementedError, match="enable_2hs"):
+        check_supported(transformers.LlamaConfig(**dense, enable_2hs=True, norm_output=True))
+    with pytest.raises(NotImplementedError, match="enable_2hs"):
+        check_supported(transformers.LlamaConfig(**{**NEMOTRON35_DRAFT, "norm_output": False}, enable_2hs=True))
 
 
 def test_attn_norm_modules_are_registered_on_the_draft_layer():

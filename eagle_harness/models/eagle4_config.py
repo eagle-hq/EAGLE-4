@@ -97,6 +97,8 @@ _STRUCTURAL_KEYS = frozenset(
         # output norms
         "norm_output",
         "enable_post_mlp_norm",
+        # two hidden states out of the MLP
+        "enable_2hs",
         # MoE
         "enable_moe",
         "moe_architecture",
@@ -116,8 +118,7 @@ _STRUCTURAL_KEYS = frozenset(
         "moe_router_bias_update_rate",
         # candidate lm_head
         "efficient_lm_head_config",
-        # retired structures, accepted only when off
-        "enable_2hs",
+        # retired structure, accepted only when off
         "enable_defa",
     }
 )
@@ -193,12 +194,13 @@ def validate_eagle4_draft_config(config) -> None:
         "use_rope",
         "norm_output",
         "enable_post_mlp_norm",
+        "enable_2hs",
         "enable_moe",
         "share_draft_embedding_from_target",
         "norm_topk_prob",
     ):
         _expect(config, name, (True, False))
-    for name in ("bias", "attention_bias", "mlp_bias", "enable_2hs", "enable_defa"):
+    for name in ("bias", "attention_bias", "mlp_bias", "enable_defa"):
         _expect(config, name, (False,))
     _expect(config, "rope_is_neox_style", (True,))
     _expect(config, "partial_rotary_factor", (None, 0, 1))
@@ -254,12 +256,14 @@ def validate_eagle4_draft_config(config) -> None:
 
 
 # Structures the config validator accepts that an adapter does not build unless it passes its own set
-# (sglang builds attn_norm, NoPE and the latent MoE; vLLM builds dense one-layer drafts with rotary positions).
+# (sglang builds attn_norm, NoPE and the latent MoE; vLLM builds dense one-layer drafts with rotary positions,
+# and the two hidden states of enable_2hs).
 # All ports are one-layer drafts with the low-rank candidate head.
 UNPORTED = {
     "enable_moe": True,
     "attn_norm": True,
     "enable_post_mlp_norm": True,
+    "enable_2hs": True,
     "use_rope": False,
     "position_embedding_type": "none",
     "partial_rotary_factor": 0,

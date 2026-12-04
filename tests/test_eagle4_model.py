@@ -137,6 +137,7 @@ def test_the_nemotron_draft_structures_are_supported():
     [
         {"moe_architecture": "sparse_swiglu", "hidden_act": "silu"},
         {"enable_post_mlp_norm": True, "norm_output": False},
+        {"enable_2hs": True},
         {"share_draft_embedding_from_target": False},
     ],
 )

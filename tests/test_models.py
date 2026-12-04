@@ -37,11 +37,17 @@ def test_plain_draft_config_passes():
     validate_eagle4_draft_config(_config(target_hidden_size=512, draft_vocab_size=1000))
 
 
+def test_two_hidden_state_draft_config_passes():
+    validate_eagle4_draft_config(_config(enable_2hs=True))
+
+
 @pytest.mark.parametrize(
     "extra, message",
     [
         ({"mystery_key": 1}, "keys this model does not implement"),
         ({"bias": True}, "bias=True"),
+        ({"enable_2hs": 1}, "enable_2hs=1"),
+        ({"enable_defa": True}, "enable_defa=True"),
         ({"num_aux_hidden_states": 2}, "num_aux_hidden_states"),
         ({"eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 2]}}, "three aux hidden states"),
         ({"efficient_lm_head_config": {"type": "pca"}}, "efficient_lm_head_config"),
