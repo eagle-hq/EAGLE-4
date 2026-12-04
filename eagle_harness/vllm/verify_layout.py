@@ -135,7 +135,7 @@ class VerifyStage:
         capture always takes the tree path. Only verify-shaped batches (several query tokens per request) reach
         these layers in a capture; decode graphs of one token per request never do.
         """
-        return self.active or torch.cuda.is_current_stream_capturing()
+        return self.active or (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
 
     def publish_slots_of(self, layer_name: str) -> torch.Tensor:
         """The buffer a linear-attention layer (one per KV cache group) publishes its group's slots to."""
@@ -160,29 +160,76 @@ class VerifyStage:
         """Gather the batch's trees from ``store`` and turn ``positions`` from chain to depth positions
         (``tree=False``: stage chains and leave the positions). ``model_positions``: the positions the model
         takes when that is another tensor than ``positions`` (``[dims, tokens]`` for M-RoPE models), moved by
-        the same amount."""
+        the same amount. One Triton launch on CUDA, :meth:`_stage_reference` elsewhere."""
         self.chain_positions[:num_tokens].copy_(positions[:num_tokens])
-        _stage_tree_kernel[(num_reqs,)](
-            store.parents,
-            store.parents.stride(0),
-            idx_mapping,
-            query_start_loc,
-            cu_num_logits,
-            positions,
-            self.parents,
-            self.ancestors,
-            self.masks,
-            self.context_lens,
-            self.slot_parents,
-            self.slot_depths,
-            W=self.width,
-            WP=triton.next_power_of_2(self.width),
-            TREE=tree,
-            num_warps=1,
-        )
+        if positions.is_cuda:
+            _stage_tree_kernel[(num_reqs,)](
+                store.parents,
+                store.parents.stride(0),
+                idx_mapping,
+                query_start_loc,
+                cu_num_logits,
+                positions,
+                self.parents,
+                self.ancestors,
+                self.masks,
+                self.context_lens,
+                self.slot_parents,
+                self.slot_depths,
+                W=self.width,
+                WP=triton.next_power_of_2(self.width),
+                TREE=tree,
+                num_warps=1,
+            )
+        else:
+            self._stage_reference(store, idx_mapping, query_start_loc, cu_num_logits, positions, num_reqs, tree)
         self.active = tree
         if model_positions is not None:
             model_positions[:, :num_tokens] += positions[:num_tokens] - self.chain_positions[:num_tokens]
+
+    def _stage_reference(
+        self,
+        store: TreeStore,
+        idx_mapping: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        positions: torch.Tensor,
+        num_reqs: int,
+        tree: bool,
+    ) -> None:
+        """:func:`_stage_tree_kernel` in torch (CPU, and the reference of the kernel), for rows ordered parent first."""
+        width, device = self.width, positions.device
+        slots = idx_mapping[:num_reqs].long()
+        starts = query_start_loc[:num_reqs].long()
+        widths = query_start_loc[1 : num_reqs + 1].long() - starts
+        is_tree = (widths > 1) & (widths == cu_num_logits[: num_reqs + 1].diff()) & tree
+        rows = torch.arange(width, device=device)
+        # Chain layout for anything that is not a tree, so the stage is valid for every request.
+        parents = torch.where(is_tree[:, None], store.parents[slots], (rows - 1).int())
+        depth = torch.zeros_like(parents)
+        ancestors = (
+            torch.tensor(WINDOW_CODES, dtype=torch.int32, device=device).view(1, 3, 1).repeat(num_reqs, 1, width)
+        )
+        masks = torch.ones(num_reqs, width, dtype=torch.int64, device=device)
+        own_bit = torch.ones((), dtype=torch.int64, device=device) << rows
+        for r in range(1, width):
+            parent = parents[:, r]
+            at = parent.clamp(min=0).long()[:, None]
+
+            def of_parent(values: torch.Tensor) -> torch.Tensor:  # 0 for a row without a parent
+                return torch.where(parent >= 0, values.gather(1, at)[:, 0], 0)
+
+            depth[:, r] = of_parent(depth) + 1
+            ancestors[:, 0, r] = parent
+            ancestors[:, 1, r] = of_parent(ancestors[:, 0])
+            ancestors[:, 2, r] = of_parent(ancestors[:, 1])
+            masks[:, r] = of_parent(masks) | own_bit[r]
+        self.context_lens[:num_reqs] = positions[starts]
+        self.parents[:num_reqs], self.ancestors[:num_reqs], self.masks[:num_reqs] = parents, ancestors, masks
+        self.slot_parents[slots], self.slot_depths[slots] = parents, depth
+        # chain position = context + row; tree position = context + depth
+        in_tree = is_tree[:, None] & (rows < widths[:, None])
+        positions[(starts[:, None] + rows)[in_tree]] += (depth - rows)[in_tree].to(positions.dtype)
 
     def restore_positions(self, positions: torch.Tensor, num_tokens: int) -> None:
         """Put the chain positions back after the verify forward (the sampler reads them)."""

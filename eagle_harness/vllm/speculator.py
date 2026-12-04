@@ -51,10 +51,11 @@ from eagle_harness.vllm.config import (
 )
 from eagle_harness.vllm.depth_stop import derived_cost_tables
 from eagle_harness.vllm.gdn_tree_verify import LinearStateCommit, check_tree_verifiable
-from eagle_harness.vllm.round_commit import KvCompactor, chainize
+from eagle_harness.vllm.kv_layout import check_kv_views
+from eagle_harness.vllm.round_commit import CpuKvCompactor, KvCompactor, chainize
 from eagle_harness.vllm.round_recorder import ServedRoundRecorder
 from eagle_harness.vllm.tree_accept import TreeRejectionSampler
-from eagle_harness.vllm.tree_drafter import TreeDrafter
+from eagle_harness.vllm.tree_drafter import TreeDrafter, greedy_chain
 from eagle_harness.vllm.verify_layout import TreeStore, VerifyStage, set_stage
 
 logger = logging.getLogger(__name__)
@@ -178,8 +179,15 @@ class HarnessSpeculator(EagleSpeculator):
             draft = next(gid for gid, group in enumerate(groups) if self.draft_layer_name in group.layer_names)
             draft_layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
             self.drafter.bind_cache(draft_layer.kv_cache, groups[draft].kv_cache_spec.block_size)
+            kv_caches = [layer.kv_cache for layer in kv_layers]
+            if self.device.type == "cpu":
+                for layer in (draft_layer, *kv_layers):
+                    check_kv_views(layer)
+                kv = CpuKvCompactor(kv_caches, kv_tables, kv_blocks)
+            else:
+                kv = KvCompactor(kv_caches, kv_tables, kv_blocks, self.device)
             self._bound = SimpleNamespace(
-                kv=KvCompactor([layer.kv_cache for layer in kv_layers], kv_tables, kv_blocks, self.device),
+                kv=kv,
                 state=LinearStateCommit(linear_layers, linear_slots, self.device),
                 draft_group=draft,
             )
@@ -193,6 +201,12 @@ class HarnessSpeculator(EagleSpeculator):
         return self.batch_policy.verified_drafts(len(req_ids), num_draft_tokens)
 
     # ------------------------------------------------------------------ verify hooks
+    def _grammar_chains(self, input_batch: Any) -> bool:
+        """Whether the batch verifies chains for a grammar: the host's masks follow the flat row order, which is a
+        chain's, so a chain accepts drafts under them and a tree only its root (:class:`TreeRejectionSampler`). CUDA
+        keeps trees."""
+        return self.device.type != "cuda" and input_batch.has_structured_output_reqs
+
     def prepare_verify_inputs(self, input_batch: Any, model_inputs: dict[str, Any], *, dummy_run: bool = False) -> None:
         if not self.tree_mode:
             return
@@ -204,6 +218,7 @@ class HarnessSpeculator(EagleSpeculator):
             tree = drafts is not None and not input_batch.has_prefill and bool((drafts >= 1).all())
             # Logits processing that reads each row's prefix needs chains (exact, fewer accepted tokens).
             tree = tree and not self.rejection_sampler.reads_draft_prefix(input_batch.idx_mapping_np)
+            tree = tree and not self._grammar_chains(input_batch)
         self.stage.stage(
             self.store,
             input_batch.idx_mapping,
@@ -325,6 +340,8 @@ class HarnessSpeculator(EagleSpeculator):
                 steps = self.drafter.mean_steps()
             if steps is not None:
                 logger.info("eagle_harness: %.2f draft steps per round (tree_depth %d)", steps, self.drafter.depth)
+        if self._grammar_chains(input_batch):  # the next round of these requests verifies chains
+            tokens, parent_rows = greedy_chain(tokens, parent_rows, self.drafter.depth)
         drafts[:, :count] = tokens
         self.store.parents[input_batch.idx_mapping, : count + 1] = parent_rows
         return drafts

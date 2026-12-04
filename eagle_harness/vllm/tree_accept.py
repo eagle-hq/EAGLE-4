@@ -83,6 +83,43 @@ def _tree_accept_kernel(
     tl.store(path_len_ptr + slot, count)
 
 
+def _accept_tree_reference(
+    target: torch.Tensor,
+    drafted: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    parents: torch.Tensor,
+    store: TreeStore,
+    sampled: torch.Tensor,
+    num_sampled: torch.Tensor,
+) -> None:
+    """:func:`_tree_accept_kernel` in torch (CPU, and the reference of the kernel)."""
+    num_reqs, width = sampled.shape
+    slots = idx_mapping[:num_reqs].long()
+    starts = cu_num_logits[:num_reqs].long()
+    rows = torch.arange(width, device=target.device)
+    in_request = rows < (cu_num_logits[1 : num_reqs + 1].long() - starts)[:, None]
+    row_target = torch.full((num_reqs, width), -1, dtype=torch.int64, device=target.device)
+    row_drafted = row_target.clone()
+    row_target[in_request] = target[(starts[:, None] + rows)[in_request]].long()
+    row_drafted[in_request] = drafted[(starts[:, None] + rows)[in_request]].long()
+    tree = parents[slots]
+    node = torch.zeros(num_reqs, dtype=torch.int64, device=target.device)
+    alive = in_request[:, 0].clone()
+    count = torch.zeros_like(num_sampled)
+    for step in range(width):
+        token = row_target.gather(1, node[:, None])
+        sampled[alive, step] = token[alive, 0].to(sampled.dtype)
+        store.path[slots[alive], step] = node[alive].int()
+        count += alive
+        children = (tree == node[:, None]) & (row_drafted == token) & (rows > 0) & in_request
+        child = torch.where(children, rows, width).amin(dim=1)
+        alive &= child < width
+        node = torch.where(alive, child, node)
+    num_sampled.copy_(count)
+    store.path_len[slots] = count
+
+
 def accept_tree(
     target: torch.Tensor,
     drafted: torch.Tensor,
@@ -91,10 +128,14 @@ def accept_tree(
     parents: torch.Tensor,
     store: TreeStore,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The walk for every request: ``(sampled [num_reqs, W], num_sampled [num_reqs])``; the path goes to ``store``."""
+    """The walk for every request: ``(sampled [num_reqs, W], num_sampled [num_reqs])``; the path goes to ``store``
+    (one Triton launch on CUDA, :func:`_accept_tree_reference` elsewhere)."""
     num_reqs = cu_num_logits.shape[0] - 1
     sampled = drafted.new_empty(num_reqs, store.width)
     num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=target.device)
+    if not target.is_cuda:
+        _accept_tree_reference(target, drafted, cu_num_logits, idx_mapping, parents, store, sampled, num_sampled)
+        return sampled, num_sampled
     _tree_accept_kernel[(num_reqs,)](
         target,
         drafted,
@@ -169,8 +210,8 @@ class TreeRejectionSampler(RejectionSampler):
     def __call__(self, logits, input_batch, draft_logits=None, invalid_drafts=None):
         # The forward ran on depth positions; the sampler and everything after it use chain positions.
         self.stage.restore_positions(input_batch.positions, input_batch.num_tokens)
-        if input_batch.has_structured_output_reqs:
-            # The host masks a flattened chain, not each node's ancestry. Only the root is safe;
+        if input_batch.has_structured_output_reqs and self.stage.active:
+            # The host masks a flattened chain, not each node's ancestry. Only the root of a tree is safe;
             # keep the whole mixed batch root-only until the host can supply tree-aware masks.
             non_root = input_batch.expanded_local_pos > 0
             invalid_drafts = non_root if invalid_drafts is None else invalid_drafts | non_root

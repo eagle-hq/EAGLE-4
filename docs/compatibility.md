@@ -64,6 +64,10 @@ tree node. EAGLE-4 rejects all non-root candidates in these batches rather than 
 mask. This also disables multi-token acceptance for unconstrained requests sharing that batch. Chain mode continues
 to use vLLM's own rejection sampler.
 
+On a CPU these batches verify a chain in place of the tree, the best-ranked path of the drafted tree, and accept
+drafts along it, since vLLM's masks fit a chain. A batch that verifies chains for another reason, such as a prefill
+in the same batch, also accepts along the chain on CUDA.
+
 This is a correctness fallback, not accelerated tree-constrained decoding. Tree acceleration for these requests
 requires the host to supply grammar masks for each node's actual ancestry. A token limit can still truncate a valid
 JSON prefix; clients must check the finish reason and validate the completed response against their schema.

@@ -5,8 +5,8 @@
 
 vLLM calls :func:`register` in every process (API server, engine core, workers)
 before it resolves the speculative config. It registers the ``eagle_harness``
-speculative method, the EAGLE-4 draft architecture and the tree attention backend (``CUSTOM``) through
-vLLM's public registries; it patches nothing.
+speculative method, the EAGLE-4 draft architecture and the tree attention backend (``CUSTOM``, on a CPU
+``CPU_ATTN``) through vLLM's public registries; it patches nothing.
 
 On a vLLM that lacks a hook (:func:`eagle_harness.vllm.adapter.missing_hooks`, including the speculative-method
 registry of branch ``eagle-hooks``) it registers nothing and logs an error with the vLLM version, the missing hooks
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 SPECULATOR = "eagle_harness.vllm.speculator:HarnessSpeculator"
 GDN_TREE_VERIFY = "eagle_harness.vllm.gdn_tree_verify:create_extension"
 TREE_ATTENTION = "eagle_harness.vllm.tree_attention.TreeFlashAttentionBackend"
+TREE_ATTENTION_CPU = "eagle_harness.vllm.tree_attention_cpu.TreeCpuAttentionBackend"
 DRAFT_ARCHITECTURE = "LlamaForCausalLMEagle4"
 DRAFT_MODEL = "eagle_harness.vllm.models:LlamaForCausalLMEagle4"
 
@@ -56,6 +57,7 @@ def register() -> bool:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
     register_backend(AttentionBackendEnum.CUSTOM, TREE_ATTENTION)  # ``--attention-backend CUSTOM``
+    register_backend(AttentionBackendEnum.CPU_ATTN, TREE_ATTENTION_CPU)  # the one backend of a CPU, whatever the flag
 
     from vllm.model_executor.models.registry import ModelRegistry
 

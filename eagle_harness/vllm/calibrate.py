@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import platform
 import statistics
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -368,12 +369,20 @@ def merge(raw_paths: list[str]) -> tuple[list[dict], list[dict], int, bool, int,
     )
 
 
+def device_name() -> str:
+    """The device the costs belong to: the GPU, or on a host without CUDA its CPU and the threads torch runs on,
+    since the cost of a CPU round follows the cores the engine was given."""
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_name()
+    return f"{platform.machine()} CPU, {torch.get_num_threads()} threads"
+
+
 def cost_key(model: str, draft: str, tp: int, dtype: Any) -> CostKey:
     """The setup the tables are measured on, checked by the server that loads them."""
     import vllm
 
     return CostKey(
-        gpu=torch.cuda.get_device_name(),
+        gpu=device_name(),
         gpu_count=tp,
         model=config_digest(model),
         draft=config_digest(draft),

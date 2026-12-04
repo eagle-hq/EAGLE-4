@@ -25,7 +25,8 @@ from eagle_harness.kernels.candidate_triton import (
 )
 from eagle_harness.kernels.gather_dot import gather_dot, gather_dot_packed
 
-# Past ~8M scores the Triton kernels (ALU bound) lose to torch's radix select.
+# Past ~8M scores the Triton kernels (ALU bound) lose to torch's radix select. On a CPU they lose at every size: there
+# is no launch to save, and their wide vectors compile for minutes.
 _SHARD_TOPK_MAX_ELEMS = 8_000_000
 _16BIT_FLOATS = (torch.float16, torch.bfloat16)
 
@@ -47,7 +48,7 @@ def shard_topk(
     if scores.stride(-1) != 1 or not 0 < k <= n:
         raise ValueError(f"shard_topk needs unit column stride and 0 < k <= {n}, got k={k}")
     limit = _SHARD_TOPK_MAX_ELEMS if max_triton_elements is None else max_triton_elements
-    if rows * n > limit or triton.cdiv(n, 8192) * k >= 32768:
+    if scores.device.type == "cpu" or rows * n > limit or triton.cdiv(n, 8192) * k >= 32768:
         local_ids = torch.topk(scores, k, dim=-1, sorted=False).indices
         return local_ids, local_ids + vocab_start
     local_ids = torch.empty((rows, k), dtype=torch.int64, device=scores.device)
@@ -87,6 +88,23 @@ def _tail_num_warps(width: int) -> int:
     if width <= 512:
         return 2
     return 4 if width <= 1024 else 8
+
+
+def _candidate_tail_reference(
+    logits: torch.Tensor, tokens: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    """:func:`candidate_tail` in torch on its ``[R, M, NC]`` views (CPU, and the reference of the kernels)."""
+    num_ranks, rows, nc = logits.shape
+    if num_ranks == 1:  # the candidates of the one rank, its tokens as they are
+        logits, tokens = logits[0], tokens[0]
+    else:
+        logits, pos = torch.topk(logits.transpose(0, 1).reshape(rows, num_ranks * nc), nc, sorted=False)
+        tokens = torch.gather(tokens.transpose(0, 1).reshape(rows, num_ranks * nc), -1, pos).long()
+    logits = logits.float()
+    if top_k == 0:
+        return logits, tokens, None
+    probs, pick = torch.topk(torch.softmax(logits, -1), top_k)
+    return logits, tokens, (probs, torch.gather(tokens, -1, pick).long())
 
 
 def candidate_tail(
@@ -135,6 +153,12 @@ def candidate_tail(
     ):
         raise ValueError("candidate_tail needs int64 or int32 tokens and unit column strides")
     device = cand_logits.device
+    views = (
+        cand_logits.as_strided((num_ranks, rows, nc), (stride_cl_r, stride_cl_m, 1)),
+        cand_tokens.as_strided((num_ranks, rows, nc), (stride_ct_r, stride_ct_m, 1)),
+    )
+    if not cand_logits.is_cuda:
+        return _candidate_tail_reference(*views, top_k)
     logits_out = torch.empty((rows, nc), dtype=torch.float32, device=device)
     tokens_out = (
         torch.empty((rows, nc), dtype=torch.int64, device=device)
@@ -150,10 +174,6 @@ def candidate_tail(
     if rows == 0:
         return logits_out, tokens_out, topk
     topk_probs, topk_tokens = topk if topk is not None else (logits_out, tokens_out)
-    views = (
-        cand_logits.as_strided((num_ranks, rows, nc), (stride_cl_r, stride_cl_m, 1)),
-        cand_tokens.as_strided((num_ranks, rows, nc), (stride_ct_r, stride_ct_m, 1)),
-    )
     if candidate.candidate_tail(
         views[0], views[1], nc, top_k, logits_out, tokens_out, topk_probs, topk_tokens, enabled=cuda_kernels
     ):

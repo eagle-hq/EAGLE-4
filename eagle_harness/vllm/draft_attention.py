@@ -18,6 +18,7 @@ from __future__ import annotations
 import torch
 
 from eagle_harness.kernels.row_attention import RowsLaunch, program_splits, rows_attention, rows_padded
+from eagle_harness.vllm import cpu_attention
 
 
 # Keys per iteration of :func:`tree_step_attention` (a [rows, 128] x [128, D] tile per step).
@@ -26,7 +27,8 @@ STEP_BLOCK = 128
 
 def tree_step_attention(
     q: torch.Tensor,
-    key_cache: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor | None,
     block_table: torch.Tensor,
     table_block: int,
     committed: torch.Tensor,
@@ -38,21 +40,25 @@ def tree_step_attention(
 ) -> torch.Tensor:
     """Attention of draft step ``step``'s ``bs * K`` rows ``q`` ``[bs * K, H, D]`` (no key lists).
 
-    ``key_cache``: the layer's KV cache viewed ``[blocks, slots, heads, 2 * D]``; ``block_table[b]`` maps request
-    ``b``'s positions to blocks of ``table_block`` tokens; ``ancestors`` ``[bs, K, depth]`` holds flat token slots.
-    The window is cut into about one program per SM in all.
+    ``keys`` / ``values``: the layer's KV cache as :func:`~eagle_harness.vllm.kv_layout.kv_views` gives it;
+    ``block_table[b]`` maps request ``b``'s positions to blocks of ``table_block`` tokens; ``ancestors``
+    ``[bs, K, depth]`` holds flat token slots. The window is cut into about one program per SM in all.
     """
+    if values is not None:  # a CPU cache: its keys are strided, and torch has BLAS
+        return cpu_attention.tree_step_attention(
+            q, keys, values, block_table, table_block, committed, ancestors, scale, step=step, window=window
+        )
     _, heads, head_dim = q.shape
     bs, top_k, _ = ancestors.shape
-    launch = RowsLaunch(splits=program_splits(bs * heads, key_cache.device), block_n=STEP_BLOCK)
+    launch = RowsLaunch(splits=program_splits(bs * heads, keys.device), block_n=STEP_BLOCK)
     rows_p = rows_padded(top_k)
     part = torch.empty(bs, heads, launch.splits + 1, rows_p, head_dim, dtype=torch.float32, device=q.device)
     part_lse = torch.empty(bs, heads, launch.splits + 1, rows_p, dtype=torch.float32, device=q.device)
     out = torch.empty_like(q)
     rows_attention(
         q,
-        key_cache,
-        None,
+        keys,
+        values,
         out,
         part,
         part_lse,

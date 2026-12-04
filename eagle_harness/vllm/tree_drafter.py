@@ -28,6 +28,36 @@ from eagle_harness.core.draft_tree import DEPTH_DECAY, DraftTree, TreeShape
 from eagle_harness.vllm.depth_stop import keep_growing, round_costs
 from eagle_harness.vllm.draft_attention import tree_step_attention
 from eagle_harness.vllm.draft_rows import draft_step_slots, store_rows_kv
+from eagle_harness.vllm.kv_layout import kv_views
+
+
+def greedy_chain(tokens: torch.Tensor, parent_rows: torch.Tensor, depth: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The verify rows of :meth:`TreeDrafter.select` (``tokens [bs, count]``, ``parent_rows [bs, count + 1]``) as a
+    chain of as many rows, for a target that verifies no trees: row ``j + 1`` is the first child of row ``j`` among the
+    tree's rows (rows are in node order, so the first child is the best-ranked one), down the tree's ``depth``. Rows
+    past a request's path keep the tree's tokens; a chain verifies any token exactly, they only accept less. Returns
+    ``(tokens, parent_rows)`` of the chain. Device ops only (no host read), ``depth`` steps."""
+    bs, count = tokens.shape
+    parents = parent_rows[:, 1:]  # the parent row of rows 1..count
+    chain = tokens.clone()
+    row = torch.zeros(bs, dtype=parents.dtype, device=tokens.device)  # the path's last row; -1 once it ends
+    for j in range(min(depth, count)):
+        is_child = parents == row[:, None]
+        has_child = is_child.any(dim=1)
+        child = is_child.int().argmax(dim=1)
+        chain[:, j] = torch.where(has_child, tokens.gather(1, child[:, None]).squeeze(1), chain[:, j])
+        row = torch.where(has_child, child + 1, -1).to(parents.dtype)
+    chain_parents = torch.arange(-1, count, dtype=parent_rows.dtype, device=parent_rows.device)
+    return chain, chain_parents.expand(bs, count + 1)
+
+
+def depth_for(depth: int, count: int) -> int:
+    """Deepest level needed for ``count`` verify nodes, or all levels if the count is unknown.
+
+    Each child's probability and depth decay can only lower its parent's score; ties favor the
+    earlier (parent) node. The best ``count`` therefore include their ancestors.
+    """
+    return min(depth, count) if count > 0 else depth
 
 
 class TreeDrafter:
@@ -69,7 +99,8 @@ class TreeDrafter:
         if attn.num_kv_heads <= 0 or attn.num_heads % attn.num_kv_heads:
             raise ValueError("draft query heads must be divisible by KV heads")
         self.head_dim = attn.head_size
-        self.kv_view: torch.Tensor | None = None
+        self.keys: torch.Tensor | None = None
+        self.values: torch.Tensor | None = None
         self.table_block_size = 0
         # CUDA graphs of the whole growth and selection, one per (batch size, count): the steps are device-only (no host
         # reads), so a round's ``depth - 1`` draft forwards and the choice of verify rows replay as one launch. ``graphs``: switched on by the speculator when
@@ -85,9 +116,10 @@ class TreeDrafter:
         self._conditional_stream = None
 
     def bind_cache(self, kv_cache: torch.Tensor, table_block_size: int) -> None:
-        """The draft layer's KV cache ``[blocks, heads, slots, 2 * head_dim]``, viewed ``[blocks, slots, heads, 2 * D]``;
-        ``table_block_size``: tokens per block of the block table (a multiple of the cache's own blocks)."""
-        self.kv_view = kv_cache.transpose(1, 2)
+        """The draft layer's KV cache ``[blocks, heads, slots, 2 * head_dim]``, viewed as the row kernels take it
+        (:func:`~eagle_harness.vllm.kv_layout.kv_views`); ``table_block_size``: tokens per block of the block table
+        (a multiple of the cache's own blocks)."""
+        self.keys, self.values = kv_views(kv_cache)
         self.table_block_size = table_block_size
 
     # ------------------------------------------------------------------ growth
@@ -102,7 +134,7 @@ class TreeDrafter:
     def grow_and_select(
         self, num_reqs: int, count: int, committed: torch.Tensor, block_table: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run draft steps ``1 .. depth - 1``, then :meth:`select` ``count`` verify rows.
+        """Grow only the levels needed for this round, then :meth:`select` ``count`` verify rows.
 
         ``committed``: ``[num_reqs]`` int64; ``block_table``: the draft KV group's (the batch's rows of the
         persistent table: a graph keeps its address). With graphs, the whole growth and the selection replay as
@@ -150,18 +182,19 @@ class TreeDrafter:
 
     def _first_decision(self, count: int) -> int | None:
         """The first step after which the tree has ``count`` nodes to rank against, if a later step remains."""
-        return next((s for s in range(1, self.depth - 1) if self.tree.shape.num_nodes(s + 1) >= count), None)
+        steps = depth_for(self.depth, count) - 1
+        return next((s for s in range(1, steps) if self.tree.shape.num_nodes(s + 1) >= count), None)
 
     def grow(
         self, num_reqs: int, committed: torch.Tensor, block_table: torch.Tensor, *, count: int = 0, stop: Any = None
     ) -> None:
-        """Draft steps ``1 .. depth - 1`` (eager; :meth:`grow_and_select` is the serving path).
+        """Draft through the verify-count bound (eager; :meth:`grow_and_select` is the serving path).
 
         ``stop``: the CUDA graph being captured; each step after the tree first holds ``count`` nodes is then captured
         into a conditional node that runs only while :func:`~eagle_harness.vllm.depth_stop.keep_growing` keeps
         ``count`` verify rows open.
         """
-        steps, k = self.depth - 1, self.top_k
+        steps, k = depth_for(self.depth, count) - 1, self.top_k
         if steps == 0:
             return
         first = self._first_decision(count) if stop is not None else None
@@ -176,9 +209,9 @@ class TreeDrafter:
             steps=steps,
             top_k=k,
             table_block=self.table_block_size,
-            cache_block=self.kv_view.shape[1],
+            cache_block=self.keys.shape[1],
         )
-        for step in range(1, self.depth):
+        for step in range(1, steps + 1):
             args = (slots[:, step - 1], blocks[step - 1], offsets[step - 1], positions[step - 1])
             if stop is None:
                 self._step(num_reqs, step, committed, block_table, *args)
@@ -248,10 +281,11 @@ class TreeDrafter:
 
         def attend(q: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
             heads, dim = self.num_heads, self.head_dim
-            store_rows_kv(self.kv_view, key, value, blocks, offsets)
+            store_rows_kv(self.keys, self.values, key, value, blocks, offsets)
             out = tree_step_attention(
                 q.view(rows, heads, dim),
-                self.kv_view,
+                self.keys,
+                self.values,
                 block_table,
                 self.table_block_size,
                 committed,
@@ -270,5 +304,5 @@ class TreeDrafter:
     def select(self, num_reqs: int, count: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The best ``count`` nodes of the grown tree as verify rows: ``(tokens [bs, count], parent_rows [bs, count + 1])``
         (:meth:`~eagle_harness.core.draft_tree.DraftTree.verify_rows`: a parent's row before its children's, row 0 the
-        root)."""
-        return self.tree.verify_rows(num_reqs, self.depth, count)
+        root). Deeper levels may still contain another round's nodes."""
+        return self.tree.verify_rows(num_reqs, depth_for(self.depth, count), count)

@@ -47,12 +47,28 @@ def _draft_step_slots_kernel(
     tl.store(positions + row, base + step, mask=ok)
 
 
+def _draft_step_slots_reference(
+    block_table: torch.Tensor, committed: torch.Tensor, steps: int, top_k: int, table_block: int, cache_block: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`draft_step_slots` in torch (CPU, and the reference of the kernel)."""
+    bs = committed.shape[0]
+    scratch = committed[:, None].long() + torch.arange(steps * top_k, device=committed.device)  # step-major
+    slots = block_table[:bs].gather(1, scratch // table_block).long() * table_block + scratch % table_block
+    slots = slots.view(bs, steps, top_k)
+    rows = slots.transpose(0, 1).contiguous().view(steps, bs * top_k)  # a step's rows: request-major, then lane
+    positions = committed.long() + torch.arange(steps, device=committed.device)[:, None]
+    return slots, rows // cache_block, rows % cache_block, positions.repeat_interleave(top_k, dim=1)
+
+
 def draft_step_slots(
     block_table: torch.Tensor, committed: torch.Tensor, *, steps: int, top_k: int, table_block: int, cache_block: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Step ``s`` (1-based) writes lane ``j`` of request ``b`` at token ``committed[b] + (s - 1) * K + j`` and runs it
     at position ``committed[b] + s - 1``. Returns ``slots [bs, steps, K]`` (flat token slots of the block table),
-    ``blocks`` / ``offsets`` ``[steps, bs * K]`` (in the cache's own blocks) and ``positions [steps, bs * K]``, int64."""
+    ``blocks`` / ``offsets`` ``[steps, bs * K]`` (in the cache's own blocks) and ``positions [steps, bs * K]``, int64.
+    One Triton launch on CUDA, :func:`_draft_step_slots_reference` elsewhere."""
+    if not committed.is_cuda:
+        return _draft_step_slots_reference(block_table, committed, steps, top_k, table_block, cache_block)
     bs = committed.shape[0]
     slots = torch.empty(bs, steps, top_k, dtype=torch.int64, device=committed.device)
     blocks = torch.empty(steps, bs * top_k, dtype=torch.int64, device=committed.device)
@@ -99,22 +115,33 @@ def _store_rows_kv_kernel(
 
 
 def store_rows_kv(
-    cache: torch.Tensor, key: torch.Tensor, value: torch.Tensor, blocks: torch.Tensor, offsets: torch.Tensor
+    keys: torch.Tensor,
+    values: torch.Tensor | None,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    blocks: torch.Tensor,
+    offsets: torch.Tensor,
 ) -> None:
-    """``cache[blocks, offsets] = cat(key, value)`` per head: ``cache`` ``[blocks, slots, heads, 2 * D]`` (any strides
-    with a unit last one), ``key`` / ``value`` ``[rows, heads * D]`` rows (unit last stride)."""
+    """Writes ``key`` / ``value`` ``[rows, heads * D]`` rows (unit last stride) at ``[blocks, offsets]`` of the draft
+    layer's KV cache per head. ``keys`` / ``values``: the cache as :func:`~eagle_harness.vllm.kv_layout.kv_views` gives
+    it; packed (any strides with a unit last one), it gets ``cat(key, value)``."""
     rows = key.shape[0]
-    heads, dim = cache.shape[2], cache.shape[3] // 2
-    assert cache.stride(3) == 1 and key.stride(1) == 1 and value.stride(1) == 1
+    heads = keys.shape[2]
+    if values is not None:  # a CPU cache: torch writes through its strided keys
+        keys[blocks, offsets] = key.unflatten(1, (heads, -1))
+        values[blocks, offsets] = value.unflatten(1, (heads, -1))
+        return
+    dim = keys.shape[3] // 2
+    assert keys.stride(3) == 1 and key.stride(1) == 1 and value.stride(1) == 1
     _store_rows_kv_kernel[(rows, heads)](
-        cache,
+        keys,
         key,
         value,
         blocks,
         offsets,
-        cache.stride(0),
-        cache.stride(1),
-        cache.stride(2),
+        keys.stride(0),
+        keys.stride(1),
+        keys.stride(2),
         key.stride(0),
         value.stride(0),
         D=dim,

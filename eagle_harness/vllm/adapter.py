@@ -80,6 +80,9 @@ HOOK_MAP: Tuple[HookUse, ...] = (
     HookUse(
         "tree attention backend (H9 plan)", "vllm.v1.attention.backends.registry:AttentionBackendEnum.CUSTOM", "gpu"
     ),
+    HookUse(
+        "tree attention backend on a CPU", "vllm.v1.attention.backends.registry:AttentionBackendEnum.CPU_ATTN", "cpu"
+    ),
     HookUse("H2 request admission (no logprobs, text only)", "", "none"),
     HookUse("H1 worker idle / batch released (deferred frees)", "", "none"),
 )

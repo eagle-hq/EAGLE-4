@@ -167,12 +167,24 @@ def test_measure_keys_tables_like_the_server(monkeypatch, tmp_path):
     )
     llm = SimpleNamespace(llm_engine=SimpleNamespace(vllm_config=config), collective_rpc=lambda name, args: [[]])
     monkeypatch.setattr(calibrate, "engine", lambda *args, **kwargs: llm)
+    monkeypatch.setattr(calibrate.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(calibrate.torch.cuda, "get_device_name", lambda *args: "fixture GPU")
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(__version__="fixture"))
     output = tmp_path / "raw.json"
     calibrate.measure(str(output), 8, False, [1], 256, 1, model="Org/target", draft="Org/draft", tp=4)
     served = calibrate.cost_key(str(snapshots["target"]), str(snapshots["draft"]), 4, "torch.bfloat16")
     assert json.loads(output.read_text())["key"] == served.to_dict()
+    assert served.gpu == "fixture GPU"
+
+
+def test_cost_key_names_the_cpu_without_cuda(monkeypatch):
+    # A server on a CPU loads calibration data too (speculator.load_model), and torch.cuda names no device there.
+    from eagle_harness.vllm import calibrate
+
+    monkeypatch.setattr(calibrate.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(__version__="fixture"))
+    key = calibrate.cost_key("target", "draft", 1, "torch.bfloat16")
+    assert key.gpu == f"{calibrate.platform.machine()} CPU, {calibrate.torch.get_num_threads()} threads"
 
 
 @pytest.mark.parametrize(

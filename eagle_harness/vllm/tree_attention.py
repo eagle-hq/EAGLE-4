@@ -13,9 +13,13 @@ graphs. Batches the stage is not active for (prefill, or no speculator) run Flas
 so do the draft model's layers.
 
 Select it with ``--attention-backend CUSTOM`` (the plugin binds that name to :class:`TreeFlashAttentionBackend`).
+A CPU has the one backend ``CPU_ATTN`` whatever that flag says, and the plugin binds that name to the twin of
+:mod:`~eagle_harness.vllm.tree_attention_cpu`.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import torch
 
@@ -26,7 +30,10 @@ from eagle_harness.vllm.verify_attention import verify_attention
 from eagle_harness.vllm.verify_layout import get_stage
 
 
-class TreeFlashAttentionImpl(FlashAttentionImpl):
+class TreeAttentionImpl:
+    """In front of an attention implementation: a tree verify batch takes :meth:`_forward_tree`, and every other
+    batch the implementation's own ``forward``."""
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -34,7 +41,7 @@ class TreeFlashAttentionImpl(FlashAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
+        attn_metadata: Any,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -53,6 +60,8 @@ class TreeFlashAttentionImpl(FlashAttentionImpl):
             )
         return self._forward_tree(query, key, value, kv_cache, attn_metadata, output, stage.masks, stage.context_lens)
 
+
+class TreeFlashAttentionImpl(TreeAttentionImpl, FlashAttentionImpl):
     def _forward_tree(
         self,
         query: torch.Tensor,

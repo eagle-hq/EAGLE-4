@@ -50,5 +50,5 @@ def test_store_rows_kv_matches_the_indexed_store(heads, dim):
     blocks, offsets = flat // block, flat % block
     want = view.clone()
     want[blocks, offsets] = torch.cat((key.reshape(rows, heads, dim), value.reshape(rows, heads, dim)), -1)
-    store_rows_kv(view, key, value, blocks, offsets)
+    store_rows_kv(view, None, key, value, blocks, offsets)
     assert torch.equal(view, want)

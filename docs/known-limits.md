@@ -103,8 +103,8 @@ to 512 concurrent requests. These limits apply around it:
   tree starts against three starts without speculation, chi-square tests at a 1 % family-wise level). vLLM
   refuses `min_p` and `logit_bias` with speculative decoding.
 - Structured output and tool calls require the model's engine parser. Raw tool syntax in text is not a structured
-  response. In a vLLM tree batch with a grammar constraint, every request in the batch advances one token per
-  verify round. Check finish reasons and validate the completed output.
+  response. In a vLLM tree batch with a grammar constraint on CUDA, every request in the batch advances one token
+  per verify round. Check finish reasons and validate the completed output.
   See [compatibility](compatibility.md#structured-output-on-vllm).
 
 ## TokenSpeed

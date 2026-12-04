@@ -26,6 +26,8 @@ W, VOCAB, SLOTS, TOP_K, NUM_LOGPROBS = 8, 64, 4, 3, 3
 # Two requests (state slots 3 and 1). The first verifies 8 rows and accepts rows 0, 2, 5, 7; the second verifies
 # 5 rows and accepts rows 0, 1, 4. Neither path is a prefix of the rows.
 TREES = [([-1, 0, 0, 1, 1, 2, 3, 5], [0, 2, 5, 7], 3), ([-1, 0, 0, 1, 1], [0, 1, 4], 1)]
+# The same two requests in a batch that verifies chains: the first accepts rows 0 to 3, the second rows 0 and 1.
+CHAINS = [(list(range(-1, 7)), [0, 1, 2, 3], 3), (list(range(-1, 4)), [0, 1], 1)]
 
 
 class _Sampler:
@@ -53,14 +55,14 @@ class _Sampler:
         return logits.float().masked_fill(logits < kth, float("-inf"))
 
 
-def _batch():
+def _batch(requests):
     """Seeded target logits, and draft tokens chosen so that the greedy walk accepts each request's path."""
     gen = torch.Generator().manual_seed(7)
-    sizes = [len(parents) for parents, _, _ in TREES]
+    sizes = [len(parents) for parents, _, _ in requests]
     logits = torch.randn(sum(sizes), VOCAB, generator=gen)
     drafted = torch.randint(0, VOCAB, (sum(sizes),), generator=gen)
     start = 0
-    for (parents, path, _), size in zip(TREES, sizes):
+    for (parents, path, _), size in zip(requests, sizes):
         argmax = logits[start : start + size].argmax(-1)
         for row in range(1, size):  # off-path rows never match their parent's argmax
             if drafted[start + row] == argmax[parents[row]]:
@@ -71,14 +73,15 @@ def _batch():
     return logits, drafted, sizes
 
 
-def _run(logprobs_mode: str, top_k: int, *, structured: bool = False):
-    logits, drafted, sizes = _batch()
-    num_reqs, num_logits = len(TREES), sum(sizes)
+def _run(logprobs_mode: str, top_k: int, *, structured: bool = False, chains: bool = False):
+    requests = CHAINS if chains else TREES
+    logits, drafted, sizes = _batch(requests)
+    num_reqs, num_logits = len(requests), sum(sizes)
     store, stage = TreeStore(SLOTS, W, DEV), VerifyStage(SLOTS, num_logits, W, DEV)
-    stage.active = False  # positions are already chain positions
-    for parents, _, slot in TREES:
+    stage.active = not chains
+    for parents, _, slot in requests:
         stage.slot_parents[slot, : len(parents)] = torch.tensor(parents, dtype=torch.int32)
-    slots = [slot for _, _, slot in TREES]
+    slots = [slot for _, _, slot in requests]
     cu = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int32)
     batch = SimpleNamespace(
         input_ids=drafted.to(DEV),
@@ -96,6 +99,7 @@ def _run(logprobs_mode: str, top_k: int, *, structured: bool = False):
         seq_lens=torch.tensor([40 + size for size in sizes], dtype=torch.int32, device=DEV),
         seq_lens_cpu_upper_bound=torch.tensor([40 + size for size in sizes], dtype=torch.int32),
     )
+    stage.chain_positions[:num_logits] = batch.positions  # the positions are chain positions already
     spec = SimpleNamespace(num_speculative_tokens=W - 1, enable_adaptive_verification=False, rejection_sample_method="")
     sampler = _Sampler(logprobs_mode, top_k)
     out = TreeRejectionSampler(sampler, spec, DEV, store, stage)(logits.clone().to(DEV), batch)
@@ -140,3 +144,13 @@ def test_structured_output_never_accepts_a_row_with_a_chain_grammar_mask(logprob
         torch.testing.assert_close(
             out.logprobs_tensors.logprobs[cu[b], 0].cpu(), reference[cu[b]].log_softmax(-1)[token]
         )
+
+
+@needs_triton
+def test_structured_output_accepts_drafts_along_a_chain():
+    # A batch that verified chains has each grammar mask on the row it was built for.
+    out, reference, cu = _run("raw_logprobs", 0, structured=True, chains=True)
+    assert out.num_sampled.cpu().tolist() == [len(path) for _, path, _ in CHAINS]
+    for b, (_, path, _) in enumerate(CHAINS):
+        tokens = out.sampled_token_ids[b, : len(path)].cpu().tolist()
+        assert tokens == [int(reference[cu[b] + row].argmax()) for row in path]

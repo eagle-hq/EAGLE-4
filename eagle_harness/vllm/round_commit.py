@@ -22,11 +22,22 @@ import torch
 import triton
 import triton.language as tl
 
+from eagle_harness.vllm.kv_layout import kv_views
+
 
 @triton.jit
 def _is_tree(query_start_loc_ptr, cu_num_logits_ptr, b):
     width = tl.load(query_start_loc_ptr + b + 1) - tl.load(query_start_loc_ptr + b)
     return (width > 1) & (width == tl.load(cu_num_logits_ptr + b + 1) - tl.load(cu_num_logits_ptr + b))
+
+
+def _tree_requests(
+    query_start_loc: torch.Tensor, cu_num_logits: torch.Tensor, num_reqs: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`_is_tree` in torch: ``(first query row, query width, whether it verified a tree)`` of each request."""
+    starts = query_start_loc[:num_reqs].long()
+    widths = query_start_loc[1 : num_reqs + 1].long() - starts
+    return starts, widths, (widths > 1) & (widths == cu_num_logits[: num_reqs + 1].diff())
 
 
 @triton.jit
@@ -143,6 +154,42 @@ class KvCompactor:
         )
 
 
+class CpuKvCompactor:
+    """:class:`KvCompactor` on CPU caches, in torch: the kernel moves a token's K and V as one run of elements, and a
+    CPU cache keeps them apart, its keys strided (:mod:`~eagle_harness.vllm.kv_layout`)."""
+
+    def __init__(
+        self, kv_caches: Sequence[torch.Tensor], block_tables: Sequence[torch.Tensor], table_block_sizes: Sequence[int]
+    ):
+        self.layers = list(zip(map(kv_views, kv_caches), block_tables, table_block_sizes))
+
+    def compact(
+        self,
+        idx_mapping: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        path: torch.Tensor,
+        path_len: torch.Tensor,
+    ) -> None:
+        num_reqs = idx_mapping.shape[0]
+        _, widths, tree = _tree_requests(query_start_loc, cu_num_logits, num_reqs)
+        slots = idx_mapping.long()
+        steps = torch.arange(1, path.shape[1], device=path.device)  # the accepted path after its root
+        moved = tree[:, None] & (steps < path_len[slots, None]) & (path[slots, 1:] != steps)
+        reqs, at = moved.nonzero(as_tuple=True)
+        context = (seq_lens[:num_reqs] - widths)[reqs].long()
+        # Every source is read before a destination is written: a row's destination can be another accepted row's
+        # source, which lies earlier in the path.
+        src, dst = context + path[slots[reqs], at + 1], context + steps[at]
+        for (keys, values), table, table_block in self.layers:
+            page = keys.shape[1]
+            src_slot = table[reqs, src // table_block].long() * table_block + src % table_block
+            dst_slot = table[reqs, dst // table_block].long() * table_block + dst % table_block
+            keys[dst_slot // page, dst_slot % page] = keys[src_slot // page, src_slot % page]
+            values[dst_slot // page, dst_slot % page] = values[src_slot // page, src_slot % page]
+
+
 @triton.jit
 def _chainize_kernel(
     idx_mapping_ptr,
@@ -179,6 +226,38 @@ def _chainize_kernel(
     tl.store(input_ids_ptr + start + rows, sampled, mask=(rows >= 1) & (rows < accepted))
 
 
+def _chainize_reference(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    src_rows: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    path: torch.Tensor,
+    path_len: torch.Tensor,
+    sampled: torch.Tensor,
+    width: int,
+) -> None:
+    """:func:`_chainize_kernel` in torch (CPU, and the reference of the kernel). Every write casts to its destination,
+    as a Triton store does: vLLM's batch keeps token ids in int32 and samples them in int64."""
+    num_reqs = idx_mapping.shape[0]
+    slots = idx_mapping.long()
+    starts, widths, tree = _tree_requests(query_start_loc, cu_num_logits, num_reqs)
+    rows = torch.arange(width, device=input_ids.device)
+    in_query = tree[:, None] & (rows < widths[:, None])
+    accepted = in_query & (rows < path_len[slots, None])
+    at = starts[:, None] + rows
+    # Row j of the round is the j-th accepted row; rows past the path are padding the draft ignores.
+    taken = starts[:, None] + torch.where(accepted, path[slots].long(), rows)
+    src_rows[at[in_query]] = taken[in_query].to(src_rows.dtype)
+    chain = (seq_lens[:num_reqs].long() - widths)[:, None] + rows
+    positions[at[in_query]] = chain[in_query].to(positions.dtype)
+    # Row j holds the token the draft is given with it: the sampled token j - 1 (row 0 keeps the root).
+    reqs, row = (accepted & (rows >= 1)).nonzero(as_tuple=True)
+    input_ids[at[reqs, row]] = sampled[reqs, row - 1].to(input_ids.dtype)
+
+
 def chainize(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
@@ -195,7 +274,23 @@ def chainize(
 ) -> None:
     """Rewrite the round's ``input_ids`` / ``positions`` in place for the draft's prefill and fill
     ``src_rows`` (preset to the identity): row ``i`` of the draft's input takes the hidden state of target row
-    ``src_rows[i]``. Only the rows of a verified tree change."""
+    ``src_rows[i]``. Only the rows of a verified tree change. One Triton launch on CUDA, :func:`_chainize_reference`
+    elsewhere."""
+    if not input_ids.is_cuda:
+        _chainize_reference(
+            input_ids,
+            positions,
+            src_rows,
+            idx_mapping,
+            query_start_loc,
+            cu_num_logits,
+            seq_lens,
+            path,
+            path_len,
+            sampled,
+            width,
+        )
+        return
     _chainize_kernel[(idx_mapping.shape[0],)](
         idx_mapping,
         query_start_loc,

@@ -393,6 +393,78 @@ def test_drafter_stops_early_only_with_a_gain_and_enough_nodes():
     assert not drafter(depth=2, min_gain=0.0).stops_early(3)
 
 
+def _candidates(rows, k, seed):
+    logits = torch.randn(rows, 50, generator=torch.Generator().manual_seed(seed))
+    return (3 * logits).softmax(-1).topk(k)
+
+
+def test_bounded_depth_keeps_the_full_trees_tokens_and_parents():
+    pytest.importorskip("vllm")
+    from eagle_harness.vllm.tree_drafter import depth_for
+
+    bs, k, depth = 2, 4, 6
+    shape = TreeShape(k, depth)
+    assert [depth_for(14, count) for count in (0, 1, 3, 11, 15)] == [14, 1, 3, 11, 14]
+    tree = DraftTree(shape, bs, H, torch.float32, torch.device("cpu"), max_verify=1, delta_slots=())
+    hidden = torch.zeros(bs * k, H)
+    root = _candidates(bs, k, 99)
+    levels = [_candidates(bs * k, k, step) for step in range(1, depth)]
+
+    def grow(limit):
+        tree.stage_root(bs, *root, hidden[:bs])
+        tree.begin(bs)
+        for step in range(1, limit):
+            tree.step(bs, step, *levels[step - 1], hidden)
+
+    grow(depth)
+    full = [tree.verify_rows(bs, depth, count) for count in range(1, 21)]
+    for count, expected in enumerate(full, 1):
+        limit = depth_for(depth, count)
+        assert limit == min(depth, count)
+        grow(limit)
+        tokens, parents = tree.verify_rows(bs, limit, count)
+        assert torch.equal(tokens, expected[0]) and torch.equal(parents, expected[1]), count
+
+
+def test_a_round_grows_no_deeper_than_its_verify_rows(monkeypatch):
+    pytest.importorskip("vllm")
+    from eagle_harness.vllm import tree_drafter
+
+    bs, k, depth = 2, 4, 6
+    attn = SimpleNamespace(
+        impl=SimpleNamespace(scale=1.0), sliding_window=None, num_heads=2, num_kv_heads=2, head_size=4
+    )
+    drafter = tree_drafter.TreeDrafter(_Draft(), attn, top_k=k, depth=depth, max_reqs=bs, device=torch.device("cpu"))
+    drafter.bind_cache(torch.zeros(1, 2, 16, 8), 16)
+    assert drafter._first_decision(2) is None  # no step remains after the first forward
+    tree = drafter.tree
+    hidden = torch.zeros(bs * k, H)
+    steps_run = []
+
+    def step(num_reqs, step, *args):
+        tree.step(num_reqs, step, *_candidates(bs * k, k, step), hidden)
+        steps_run.append(step)
+
+    monkeypatch.setattr(drafter, "_step", step)
+    monkeypatch.setattr(
+        tree_drafter, "draft_step_slots", lambda *a, steps, **kw: (torch.zeros(bs, steps, k), *[[None] * steps] * 3)
+    )
+    committed, table = torch.zeros(bs, dtype=torch.int64), torch.zeros(bs, 1, dtype=torch.int32)
+    root = _candidates(bs, k, 99)
+    drafter.seed(bs, *root, hidden[:bs])
+    drafter.grow(bs, committed, table)  # unknown count: full depth
+    assert steps_run == list(range(1, depth))
+    full = [tree.verify_rows(bs, depth, count) for count in range(1, 21)]
+    for count, expected in enumerate(full, 1):
+        tree.scores[:bs, k:] = 1.0  # stale deeper nodes would outrank this round's
+        steps_run.clear()
+        drafter.seed(bs, *root, hidden[:bs])
+        tokens, parents = drafter.grow_and_select(bs, count, committed, table)
+        assert len(steps_run) < count, count
+        assert steps_run == list(range(1, tree_drafter.depth_for(depth, count))), count
+        assert torch.equal(tokens, expected[0]) and torch.equal(parents, expected[1]), count
+
+
 # ---------------------------------------------------------------------------------------------- GPU: captured growth
 class _Model:
     """A tiny draft with the interface TreeDrafter drives: rows attend through ``attend``; ``temp`` (a device tensor)

@@ -47,7 +47,9 @@ def test_tree_step_attention_matches_dense_torch(bs, step, committed, window, gr
     q, kv, table, table_block, committed_t, ancestors = _case(
         bs, top_k, heads, d, step, committed, window, kv_heads=kv_heads
     )
-    got = tree_step_attention(q, kv, table, table_block, committed_t, ancestors, d**-0.5, step=step, window=window)
+    got = tree_step_attention(
+        q, kv, None, table, table_block, committed_t, ancestors, d**-0.5, step=step, window=window
+    )
     flat = kv.reshape(-1, kv_heads, 2 * d).repeat_interleave(group_size, dim=1).float()
     for b in range(bs):
         # each row sees the window frozen at the last committed position c - 1, then its own ancestors
@@ -139,4 +141,4 @@ def test_rows_reject_nonintegral_query_groups(kv_heads):
     q, cache, table, table_block, lengths, ancestors = _case(1, 4, 8, 64, 1, [70], 0)
     invalid = torch.empty(cache.shape[0], cache.shape[1], kv_heads, cache.shape[3], device=DEV)
     with pytest.raises(ValueError, match="must be divisible"):
-        tree_step_attention(q, invalid, table, table_block, lengths, ancestors, 0.125, step=1, window=0)
+        tree_step_attention(q, invalid, None, table, table_block, lengths, ancestors, 0.125, step=1, window=0)
