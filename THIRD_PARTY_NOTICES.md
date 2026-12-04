@@ -15,6 +15,8 @@ points to the full license texts in [`LICENSES/`](LICENSES/).
 | `eagle_harness/sglang/models/llama_eagle4.py` | `python/sglang/srt/models/llama_eagle3.py` (decoder layer with the concatenated embedding and hidden-state input) | sglang, which adapted it from SafeAILab EAGLE `eagle/model/cnets.py` | Apache-2.0 (sglang, EAGLE) |
 | `eagle_harness/sglang/tail_mask.py` | `include/flashinfer/attention/variants.cuh` (`DefaultAttention`, as the attention variant's template) | FlashInfer | Apache-2.0 |
 | `eagle_harness/tokenspeed/tree_round/ops/csrc/tvm_ffi_utils.h` | `tvm_ffi_utils.h` (tensor validation and CUDA stream interop) | FlashInfer | Apache-2.0 |
+| `eagle_harness/vllm/runner_kernels/` (every file except `__init__.py`, `constants.py` and `utils.py`) | the Triton kernels of Model Runner V2 in `vllm/v1/worker/gpu/` and `vllm/v1/worker/mamba_utils.py`, rewritten in torch (each file names its sources) | vLLM | Apache-2.0 |
+| `eagle_harness/vllm/runner_kernels/counter_random.py` | in addition `python/triton/language/random.py` (`philox_impl` and `uint_to_uniform_float`, which vLLM's sampling kernels reach through `tl.rand`) | Triton | MIT |
 
 The engine adapters (`eagle_harness/sglang/`, `eagle_harness/vllm/`) also import, subclass and call sglang, vLLM and
 FlashInfer classes at run time. That code is not copied into eagle-harness: it comes from the engine you install,
@@ -66,6 +68,12 @@ Source: <https://github.com/flashinfer-ai/flashinfer>.
 
 Copyright 2025 SafeAI Lab (SAIL). Licensed under the Apache License, Version 2.0
 ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)). Source: <https://github.com/SafeAILab/EAGLE>.
+
+### Triton
+
+Copyright 2018-2020 Philippe Tillet. Copyright 2020-2022 OpenAI. Licensed under the MIT License, whose copyright
+lines and permission notice are in [`LICENSES/MIT-triton.txt`](LICENSES/MIT-triton.txt).
+Source: <https://github.com/triton-lang/triton/>.
 
 ## Prebuilt native library
 

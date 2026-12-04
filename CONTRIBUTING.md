@@ -45,6 +45,7 @@ tests. Each engine's tests skip without it.
 ```bash
 pytest tests                      # CPU tests (the *_gpu.py files skip without a GPU)
 pytest tests/test_*_gpu.py        # GPU kernel tests against their torch references, on a supported GPU
+pytest tests/test_runner_kernels.py  # vLLM's runner kernels against their torch versions, on vLLM's CPU build
 pipx run ruff==0.15.1 check .     # lint (line length 120)
 ```
 

@@ -6,7 +6,9 @@
 vLLM calls :func:`register` in every process (API server, engine core, workers)
 before it resolves the speculative config. It registers the ``eagle_harness``
 speculative method, the EAGLE-4 draft architecture and the tree attention backend (``CUSTOM``, on a CPU
-``CPU_ATTN``) through vLLM's public registries; it patches nothing.
+``CPU_ATTN``) through vLLM's public registries. On a host without a usable Triton it also registers torch kernels
+for Model Runner V2 and sets two attributes of vLLM for them (:mod:`~eagle_harness.vllm.runner_kernels`); on every
+other host it patches nothing.
 
 On a vLLM that lacks a hook (:func:`eagle_harness.vllm.adapter.missing_hooks`, including the speculative-method
 registry of branch ``eagle-hooks``) it registers nothing and logs an error with the vLLM version, the missing hooks
@@ -36,6 +38,10 @@ def register() -> bool:
     _log_through_vllm()
     if not check_for_registration("vllm"):
         return False
+
+    from eagle_harness.vllm.runner_kernels import register as register_runner_kernels
+
+    register_runner_kernels()
 
     from vllm.v1.spec_decode.registry import SpeculativeMethodSpec, register_speculative_method
 

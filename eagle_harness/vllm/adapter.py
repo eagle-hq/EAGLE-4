@@ -83,6 +83,7 @@ HOOK_MAP: Tuple[HookUse, ...] = (
     HookUse(
         "tree attention backend on a CPU", "vllm.v1.attention.backends.registry:AttentionBackendEnum.CPU_ATTN", "cpu"
     ),
+    HookUse("Model Runner V2 kernels without Triton", "vllm.triton_utils.dispatcher:register_kernels", "cpu"),
     HookUse("H2 request admission (no logprobs, text only)", "", "none"),
     HookUse("H1 worker idle / batch released (deferred frees)", "", "none"),
 )
