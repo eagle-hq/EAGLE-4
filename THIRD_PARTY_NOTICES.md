@@ -17,6 +17,7 @@ points to the full license texts in [`LICENSES/`](LICENSES/).
 | `eagle_harness/tokenspeed/tree_round/ops/csrc/tvm_ffi_utils.h` | `tvm_ffi_utils.h` (tensor validation and CUDA stream interop) | FlashInfer | Apache-2.0 |
 | `eagle_harness/vllm/runner_kernels/` (every file except `__init__.py`, `constants.py` and `utils.py`) | the Triton kernels of Model Runner V2 in `vllm/v1/worker/gpu/` and `vllm/v1/worker/mamba_utils.py`, rewritten in torch (each file names its sources) | vLLM | Apache-2.0 |
 | `eagle_harness/vllm/runner_kernels/counter_random.py` | in addition `python/triton/language/random.py` (`philox_impl` and `uint_to_uniform_float`, which vLLM's sampling kernels reach through `tl.rand`) | Triton | MIT |
+| `power/workloads/rag.jsonl` | five pages of `docs/` (`usage/security.md`, `design/hybrid_kv_cache_manager.md`, `design/arch_overview.md`, `design/plugin_system.md` and `governance/process.md`), each cut to about 1,800 tokens, as the documents of the prompts | vLLM | Apache-2.0 |
 
 The engine adapters (`eagle_harness/sglang/`, `eagle_harness/vllm/`) also import, subclass and call sglang, vLLM and
 FlashInfer classes at run time. That code is not copied into eagle-harness: it comes from the engine you install,

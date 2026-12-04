@@ -7,3 +7,6 @@ REVISION
 eagle_harness/kernels/_native/
 .docker-release/
 eagle-calibration-*/
+power/wheels/
+power/calibration/
+power/results/

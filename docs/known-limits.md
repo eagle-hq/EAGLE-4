@@ -20,6 +20,8 @@ kernel is a startup check.
   so they count as the engine's own numerics. An architecture that loads is not yet qualified.
 - Serving measurements cover NVIDIA B300 and SGLang on AMD MI355X. Compilation on another NVIDIA or AMD
   architecture is separate evidence. Multi-node deployment and pipeline parallelism are being qualified.
+- vLLM on a CPU is checked for correct output on x86-64 and on an emulated Power10 system.
+  Its speed on a Power machine is not in the support matrix.
 - Throughput depends on the model, draft, engine, precision, TP size, attention backend, context length and
   workload. A result at one concurrency does not establish a result at another.
 

@@ -19,6 +19,7 @@ python -m eagle_harness.kernels.arch
 | native CUDA library | NVIDIA only: the candidate tail from sm_80, the cluster shard top-k from sm_90 | the candidate head |
 | programmatic dependent launch | NVIDIA sm_90 and newer | launch overlap between dependent kernels |
 | Gluon GDN tree verify | NVIDIA sm_103 (B300) | the GDN tree recurrence at one request |
+| torch | a CPU under vLLM's CPU build | the tree round and the chain on vLLM ([vLLM on a CPU](#vllm-on-a-cpu)) |
 
 On a GPU outside these tiers, or without an importable Triton, the server refuses `EAGLE_HARNESS` at startup with the
 reason, for example `... is older than NVIDIA sm_80 (A100)`.
@@ -99,6 +100,26 @@ values and whole GQA groups (TP1 to TP8 of Qwen3.8-27B measured, 1.3x to 1.7x fa
   capture, so serving shapes are checked),
 - any self-check failure, compile error or launch error turns the Gluon kernel off for the process, and a Triton
   build without Gluon keeps the Triton kernel.
+
+## vLLM on a CPU
+
+On a CPU the round of a dense target runs in torch. The Triton kernels that such a round launches in the vLLM adapter
+each have a torch reference with the same outputs, and the adapter launches the kernel on CUDA and calls the
+reference elsewhere. The two attentions of a tree round, the verify rows and the draft rows, run in
+`vllm/cpu_attention.py` on vLLM's CPU attention backend, whose cache keeps the keys of a block apart from its values
+(`vllm/kv_layout.py`).
+
+vLLM's Model Runner V2 prepares its batches and samples with 56 Triton kernels of its own. On a host whose Triton has
+no CPU backend, such as IBM Power, the engine reports no usable Triton, and `eagle_harness/vllm/runner_kernels` then
+registers a torch function for each of those kernels through the engine's kernel registry
+(`vllm/triton_utils/dispatcher.py`). Each function takes the arguments of the kernel it stands in for and writes the
+same outputs, and plain decoding on that server runs on the same functions. The engine's config admits Model Runner V2
+only where it finds Triton, and the registration therefore also sets that flag of the config. On a host with a usable
+Triton the registration does nothing.
+
+`tests/test_runner_kernels.py` launches each kernel of the engine through Triton's CPU backend and its torch function
+on equal arguments, at 1, 2, 3 and 5 requests and at 1, 2 and 5 drafts. Integer outputs and the bits of the
+counter-based random numbers are equal, and the sampled arithmetic agrees within a relative tolerance of 2e-6.
 
 ## Mamba2 tree verify
 
